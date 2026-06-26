@@ -18,6 +18,9 @@ contract ZRC20Vesting {
     event GrantCreated(address indexed beneficiary, uint256 amount, uint64 start, uint64 cliff, uint64 duration);
     event TokensReleased(address indexed beneficiary, uint256 amount);
     event GrantRevoked(address indexed beneficiary, uint256 returned);
+    /// @notice H-17 fix: emitted when owner announces intent to revoke. Beneficiary has
+    ///         REVOKE_TIMELOCK seconds to release any vested tokens before revocation lands.
+    event RevokeAnnounced(address indexed beneficiary, uint64 effectiveAt);
 
     // ─── Vesting Grant ────────────────────────────────────────────────────
 
@@ -37,6 +40,17 @@ contract ZRC20Vesting {
     address public           owner;
 
     mapping(address => Grant) public grants;
+
+    // ─── H-17 Revocation Timelock ─────────────────────────────────────────
+    // Owner must first announce intent to revoke; beneficiary then has
+    // REVOKE_TIMELOCK seconds to claim any vested tokens before the revocation
+    // becomes effective. This closes the key-compromise instant-drain vector.
+
+    /// Minimum notice period before revocation can execute (30 days).
+    uint64 public constant REVOKE_TIMELOCK = 30 days;
+
+    /// beneficiary → timestamp when revocation was announced (0 = not announced).
+    mapping(address => uint64) public revokeAnnounced;
 
     // ─── Constructor ──────────────────────────────────────────────────────
 
@@ -101,18 +115,53 @@ contract ZRC20Vesting {
         return _vested(grants[beneficiary], uint64(block.timestamp));
     }
 
-    // ─── Revoke ───────────────────────────────────────────────────────────
+    // ─── Revoke (H-17 timelock) ───────────────────────────────────────────
 
+    /**
+     * @notice Step 1 of 2 — announce intent to revoke a grant.
+     *
+     * H-17 fix: a 30-day notice period gives the beneficiary time to release
+     * any vested tokens before the revocation takes effect, closing the
+     * key-compromise instant-drain vector. After calling this, the beneficiary
+     * can still call release() for tokens already vested.
+     *
+     * @param beneficiary The address whose grant will be revoked.
+     */
+    function announceRevoke(address beneficiary) external {
+        require(msg.sender == owner, "Vesting: not owner");
+        Grant storage g = grants[beneficiary];
+        require(g.revocable,                    "Vesting: not revocable");
+        require(!g.revoked,                     "Vesting: already revoked");
+        require(revokeAnnounced[beneficiary] == 0, "Vesting: already announced");
+
+        revokeAnnounced[beneficiary] = uint64(block.timestamp);
+        emit RevokeAnnounced(beneficiary, uint64(block.timestamp) + REVOKE_TIMELOCK);
+    }
+
+    /**
+     * @notice Step 2 of 2 — execute the revocation after REVOKE_TIMELOCK has elapsed.
+     *
+     * Any tokens vested up to this point remain claimable by the beneficiary
+     * even after revocation (release() still works for the vested portion).
+     *
+     * @param beneficiary The address whose grant is being revoked.
+     */
     function revoke(address beneficiary) external {
         require(msg.sender == owner, "Vesting: not owner");
         Grant storage g = grants[beneficiary];
         require(g.revocable,  "Vesting: not revocable");
         require(!g.revoked,   "Vesting: already revoked");
 
+        uint64 announced = revokeAnnounced[beneficiary];
+        require(announced != 0,                                    "Vesting: revoke not announced");
+        require(block.timestamp >= announced + REVOKE_TIMELOCK,    "Vesting: timelock active");
+
         uint256 vestedNow = _vested(g, uint64(block.timestamp));
         uint256 unvested  = g.amount - vestedNow;
 
         g.revoked = true;
+        delete revokeAnnounced[beneficiary];
+
         if (unvested > 0) {
             require(token.transfer(owner, unvested), "Vesting: revoke transfer failed");
             emit GrantRevoked(beneficiary, unvested);

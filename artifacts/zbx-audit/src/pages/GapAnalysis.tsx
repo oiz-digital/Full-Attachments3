@@ -1,6 +1,17 @@
 import { modules, findings, metrics } from "@/data/auditData";
 
-const criticalGaps = [
+const criticalGaps: Array<{
+  id: string;
+  title: string;
+  category: string;
+  severity: string;
+  file: string;
+  impact: string;
+  fix: string;
+  blocker: boolean;
+  status: "resolved" | "partial" | "open";
+  resolvedNote: string | undefined;
+}> = [
   {
     id: "GAP-01",
     title: "EVM CALL/CREATE Family Missing",

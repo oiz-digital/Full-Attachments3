@@ -108,6 +108,27 @@ contract ZbxAMM is ReentrancyGuard {
     ///         default; 100 % of swap fee goes to LPs).
     uint256 public kLast;
 
+    // ─── H-14 TWAP Snapshot Oracle ────────────────────────────────────────
+    // Flash loans can manipulate spot prices within a single block but cannot
+    // move the TWAP accumulator (timeElapsed == 0 guard in _update prevents it).
+    // However, TWAP computed over very short windows (< MIN_TWAP_WINDOW) is
+    // still vulnerable to sustained multi-block price pushing. This ring buffer
+    // lets consumers enforce a minimum observation window before trusting prices.
+
+    struct Observation {
+        uint32  timestamp;
+        uint256 price0Cumulative;
+        uint256 price1Cumulative;
+    }
+
+    /// Minimum seconds a TWAP window must span to be considered safe.
+    uint32 public constant MIN_TWAP_WINDOW = 300; // 5 minutes
+
+    /// Ring buffer of the last 24 price snapshots (one per observe() call).
+    Observation[24] public observations;
+    uint8  public observationIndex;
+    uint8  public observationCount;
+
     // ─── Reentrancy ───────────────────────────────────────────────────────
 
     // SEC-2026-05-09: migrated to libraries/ReentrancyGuard.sol.
@@ -451,6 +472,69 @@ contract ZbxAMM is ReentrancyGuard {
     /// @dev    DEX-V2 upgrade: was missing (`S21-FOLLOWUP-AMM-INTERFACE-RECONCILIATION`).
     function sync() external nonReentrant {
         _update(_bal(token0), _bal(token1), _reserve0, _reserve1);
+    }
+
+    // ─── H-14 TWAP Oracle — observe + getTWAP ────────────────────────────
+
+    /// @notice Store a price-cumulative snapshot in the ring buffer.
+    ///         Call at least MIN_TWAP_WINDOW seconds apart for a safe TWAP.
+    ///         Anyone can call; snapshots are only useful when time has passed.
+    function observe() external {
+        uint32 ts = uint32(block.timestamp % 2**32);
+        uint32 elapsed;
+        unchecked { elapsed = ts - _blockTimestampLast; } // (d)
+        require(elapsed > 0, "ZbxAMM: same block, no new data");
+
+        uint8 idx = observationIndex;
+        observations[idx] = Observation({
+            timestamp:         ts,
+            price0Cumulative:  price0CumulativeLast,
+            price1Cumulative:  price1CumulativeLast
+        });
+        unchecked {
+            observationIndex = uint8((idx + 1) % 24); // (c) bounded ring
+            if (observationCount < 24) observationCount++;
+        }
+    }
+
+    /// @notice Compute TWAP over a completed observation window.
+    ///
+    /// Returns (price0Avg, price1Avg) as UQ112x112 fixed-point values:
+    ///   human price = result / 2^112
+    ///
+    /// Reverts if:
+    ///   - windowSeconds < MIN_TWAP_WINDOW (5 min) — too short to be safe
+    ///   - Fewer than 2 observations stored — insufficient history
+    ///   - Oldest observation does not cover the requested window
+    ///
+    /// @param windowSeconds  Minimum age of the observation window in seconds.
+    function getTWAP(uint32 windowSeconds)
+        external
+        view
+        returns (uint256 price0Avg, uint256 price1Avg)
+    {
+        require(windowSeconds >= MIN_TWAP_WINDOW, "ZbxAMM: TWAP window too short");
+        require(observationCount >= 2, "ZbxAMM: insufficient observations");
+
+        // Newest observation (most recent observe() call).
+        uint8 newestIdx;
+        unchecked { newestIdx = uint8((observationIndex + 24 - 1) % 24); }
+        Observation memory newest = observations[newestIdx];
+
+        // Oldest observation in the ring buffer.
+        uint8 oldestIdx = observationCount < 24
+            ? 0
+            : observationIndex; // ring is full — next write slot = oldest
+        Observation memory oldest = observations[oldestIdx];
+
+        uint32 actualWindow;
+        unchecked { actualWindow = newest.timestamp - oldest.timestamp; } // (d)
+        require(actualWindow >= windowSeconds, "ZbxAMM: observation window too short");
+
+        unchecked {
+            price0Avg = (newest.price0Cumulative - oldest.price0Cumulative) / actualWindow;
+            price1Avg = (newest.price1Cumulative - oldest.price1Cumulative) / actualWindow;
+        }
     }
 
     // ─── Convenience: amountOut quoted at current reserves ────────────────

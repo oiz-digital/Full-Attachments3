@@ -35,6 +35,8 @@ contract ZbxPayId is ReentrancyGuard {
     event PayIdReleased(string indexed name, address indexed owner);
     event ChainAddressSet(string indexed name, uint256 chainId, string chainAddress);
     event SubIdIssued(string indexed parentName, string indexed subId, address indexed to);
+    /// @notice H-16 fix: emitted when a commitment is stored for commit-reveal registration.
+    event Committed(address indexed committer, bytes32 commitment);
 
     // ─── Structs ──────────────────────────────────────────────────────────
 
@@ -67,6 +69,21 @@ contract ZbxPayId is ReentrancyGuard {
 
     uint256 public totalRegistered;
 
+    // ─── H-16 Commit-Reveal ───────────────────────────────────────────────
+    // Prevent frontrunning: callers must first commit a hash of their intent,
+    // wait COMMIT_DELAY blocks, then reveal. The commitment binds (msg.sender,
+    // payId, wallet, salt) so mempool observers cannot snipe the registration.
+
+    /// Minimum blocks between commit and reveal (prevents same-block replay).
+    uint256 public constant COMMIT_DELAY  = 2;
+    /// Commitment expires after this many blocks (keeps state clean).
+    uint256 public constant COMMIT_EXPIRY = 100;
+
+    /// commitment hash → committer address (address(0) if not committed).
+    mapping(bytes32 => address) public commitments;
+    /// commitment hash → block number at commit time.
+    mapping(bytes32 => uint256) public commitBlock;
+
     // ─── Modifiers ────────────────────────────────────────────────────────
 
     modifier onlyPayIdOwner(string memory name) {
@@ -86,14 +103,52 @@ contract ZbxPayId is ReentrancyGuard {
     // ─── Registration ─────────────────────────────────────────────────────
 
     /**
-     * @notice Register a Pay ID.
+     * @notice Step 1 of 2 — commit intent to register a Pay ID.
+     *
+     * H-16 fix (commit-reveal anti-frontrun):
+     *   Build the commitment off-chain:
+     *     commitment = keccak256(abi.encodePacked(msg.sender, payId, wallet, salt))
+     *   where `salt` is a random bytes32. After COMMIT_DELAY blocks, call
+     *   register() with the same arguments to complete registration.
+     *
+     * @param commitment  keccak256(abi.encodePacked(caller, payId, wallet, salt))
+     */
+    function commit(bytes32 commitment) external {
+        require(commitments[commitment] == address(0), "ZbxPayId: already committed");
+        commitments[commitment] = msg.sender;
+        commitBlock[commitment] = block.number;
+        emit Committed(msg.sender, commitment);
+    }
+
+    /**
+     * @notice Step 2 of 2 — reveal and register a Pay ID.
+     *
+     * Must be called at least COMMIT_DELAY blocks after commit() and within
+     * COMMIT_EXPIRY blocks. The salt must match what was used in commit().
+     *
      * @param payId  Can be "ali" or "ali@zbx" — both accepted.
      *               Result: ali@zbx maps to wallet.
      * @param wallet Wallet address to link.
+     * @param salt   Random bytes32 used when building the commitment.
      */
-    function register(string calldata payId, address wallet) external payable {
+    function register(
+        string calldata payId,
+        address wallet,
+        bytes32 salt
+    ) external payable {
         require(msg.value >= registrationFee, "ZbxPayId: insufficient fee");
         require(wallet != address(0), "ZbxPayId: zero address");
+
+        // H-16: verify commitment
+        bytes32 commitment = keccak256(abi.encodePacked(msg.sender, payId, wallet, salt));
+        require(commitments[commitment] == msg.sender, "ZbxPayId: no commitment");
+        uint256 cb = commitBlock[commitment];
+        require(block.number >= cb + COMMIT_DELAY,  "ZbxPayId: commit too recent");
+        require(block.number <= cb + COMMIT_EXPIRY, "ZbxPayId: commitment expired");
+
+        // Consume the commitment so it cannot be replayed.
+        delete commitments[commitment];
+        delete commitBlock[commitment];
 
         string memory name = _stripSuffix(_normalize(payId));
         _validateName(name);
