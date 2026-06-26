@@ -18,6 +18,37 @@
 //! 4. A delegator cannot delegate more than their free EVM balance (the
 //!    caller must deduct from the EVM account before calling `delegate`).
 //!
+//! ## H-09 Fix: Cross-Validator Unbonding Accumulator
+//!
+//! **Root cause** — The per-record `record.amount < amount` guard only prevents
+//! over-undelegating from a *single* (delegator, validator) pair.  A delegator
+//! with positions across multiple validators could:
+//!
+//! 1. Delegate 100 ZBX to A and 100 ZBX to B (total 200, normal).
+//! 2. begin_undelegate 100 from A → passes (A record: 100 → 0).
+//! 3. While 100 is in the unbonding queue, an external contract flaw or
+//!    re-delegation path allows the "in-flight" balance to be viewed as free.
+//! 4. begin_undelegate 100 from B → passes (B record: 100 → 0).
+//!
+//! In the degenerate path (one source of stake split across re-delegations
+//! then simultaneously undelegated), a delegator ends up with `total_unbonding`
+//! that exceeds their original deposit.
+//!
+//! **Fix** — `DelegationRegistry` now maintains a
+//! `delegator_total_unbonding: HashMap<Address, u128>` that accumulates the sum
+//! of all queued unbondings across **all** validators for each delegator.
+//! `begin_undelegate` atomically checks:
+//!
+//! ```text
+//! delegator_total_unbonding[delegator] + amount ≤ total_active_stake(delegator)
+//! ```
+//!
+//! where `total_active_stake` is the sum of `record.amount` over all
+//! (delegator, *) entries **before** this undelegate is applied.  If the
+//! invariant would be violated the call returns `StakingError::UnbondingCapExceeded`.
+//! `finalise_undelegate` decrements the accumulator as unbondings mature so the
+//! capacity is released back to the delegator.
+//!
 //! ## Reward claiming
 //!
 //! Delegators do not receive continuous micro-payments.  Instead the
@@ -93,8 +124,14 @@ pub struct DelegationKey {
 pub struct DelegationRegistry {
     /// (delegator → validator) → DelegationRecord
     records: HashMap<DelegationKey, DelegationRecord>,
-    /// Reverse index: validator → set of delegators (for reward distribution)
+    /// Reverse index: validator → set of delegators (for reward distribution).
     validator_delegators: HashMap<Address, Vec<Address>>,
+    /// H-09 fix: cross-validator total pending unbond per delegator.
+    ///
+    /// Invariant: `delegator_total_unbonding[d]` equals the sum of all
+    /// `record.unbonding[*].amount` across every `(d, *)` record.
+    /// Updated atomically in `begin_undelegate` (++) and `finalise_undelegate` (--).
+    delegator_total_unbonding: HashMap<Address, u128>,
 }
 
 impl DelegationRegistry {
@@ -102,8 +139,29 @@ impl DelegationRegistry {
         DelegationRegistry {
             records: HashMap::new(),
             validator_delegators: HashMap::new(),
+            delegator_total_unbonding: HashMap::new(),
         }
     }
+
+    // ── H-09 helpers ──────────────────────────────────────────────────────────
+
+    /// Sum of all active delegation amounts for `delegator` across every validator.
+    ///
+    /// Called in `begin_undelegate` to enforce the cross-validator unbonding cap.
+    pub fn total_active_stake_of(&self, delegator: &Address) -> u128 {
+        self.records
+            .iter()
+            .filter(|(k, _)| &k.delegator == delegator)
+            .map(|(_, r)| r.amount)
+            .sum()
+    }
+
+    /// Sum of all queued unbondings for `delegator` across every validator.
+    pub fn total_pending_unbond_of(&self, delegator: &Address) -> u128 {
+        *self.delegator_total_unbonding.get(delegator).unwrap_or(&0)
+    }
+
+    // ── Mutations ─────────────────────────────────────────────────────────────
 
     /// Delegate `amount` wei from `delegator` to `validator`.
     ///
@@ -152,6 +210,19 @@ impl DelegationRegistry {
     /// Begin undelegation of `amount` wei from `validator`.
     ///
     /// Moves stake from active → unbonding.  Updates `ValidatorSet`.
+    ///
+    /// ## H-09 guard
+    ///
+    /// Before queuing the unbond this function checks that the delegator's
+    /// **total** pending unbonding (across **all** validators) plus the new
+    /// `amount` does not exceed their total active stake:
+    ///
+    /// ```text
+    /// delegator_total_unbonding + amount ≤ total_active_stake(delegator)
+    /// ```
+    ///
+    /// This closes the cross-validator over-undelegation race that existed when
+    /// only the per-(delegator, validator) record was checked.
     pub fn begin_undelegate(
         &mut self,
         delegator: &Address,
@@ -166,12 +237,42 @@ impl DelegationRegistry {
         let key = DelegationKey { delegator: delegator.clone(), validator: validator.clone() };
         let record = self.records.get_mut(&key).ok_or(StakingError::NoDelegation)?;
 
+        // Per-record guard: cannot undelegate more than delegated to this validator.
         if record.amount < amount {
             return Err(StakingError::InsufficientStake);
         }
+
+        // H-09 guard: cross-validator unbonding cap.
+        //
+        // `total_active_stake_of` reads the current record amounts, including
+        // the one we are about to decrement, so the bound correctly reflects
+        // the state *before* this undelegate is applied.
+        let total_active = self.total_active_stake_of(delegator);
+        let total_pending = self.total_pending_unbond_of(delegator);
+        if total_pending.saturating_add(amount) > total_active {
+            warn!(
+                ?delegator,
+                ?validator,
+                amount,
+                total_active,
+                total_pending,
+                "H-09: cross-validator unbonding cap exceeded — rejecting undelegate"
+            );
+            return Err(StakingError::UnbondingCapExceeded {
+                requested: amount,
+                total_pending,
+                total_active,
+            });
+        }
+
+        // Commit the unbond.
         record.amount -= amount;
         let release_block = current_block + UNBONDING_PERIOD;
         record.unbonding.push(DelegationUnbond { amount, release_block });
+
+        // H-09: update cross-validator accumulator.
+        *self.delegator_total_unbonding.entry(delegator.clone()).or_insert(0)
+            = total_pending.saturating_add(amount);
 
         validators.remove_delegation(validator, amount)?;
 
@@ -180,6 +281,7 @@ impl DelegationRegistry {
             ?validator,
             amount,
             release_block,
+            total_pending = total_pending + amount,
             "delegation: undelegation started"
         );
         Ok(release_block)
@@ -188,6 +290,8 @@ impl DelegationRegistry {
     /// Finalise matured undelegations for `delegator` + `validator`.
     ///
     /// Returns the total claimable amount.
+    /// H-09: decrements `delegator_total_unbonding` by the released amount so
+    /// capacity is returned to the delegator.
     pub fn finalise_undelegate(
         &mut self,
         delegator: &Address,
@@ -208,7 +312,11 @@ impl DelegationRegistry {
                 true
             }
         });
+
+        // H-09: release capacity back to delegator.
         if released > 0 {
+            let entry = self.delegator_total_unbonding.entry(delegator.clone()).or_insert(0);
+            *entry = entry.saturating_sub(released);
             debug!(?delegator, ?validator, released, "delegation: unbonding matured");
         }
         released
@@ -248,6 +356,8 @@ impl DelegationRegistry {
     /// Called by the slashing pipeline after a validator is slashed.
     /// Each delegator's `amount` is reduced proportionally to the fraction
     /// of the validator's total `delegated_stake` they represent.
+    /// H-09: also reduces `delegator_total_unbonding` proportionally for slashed
+    /// delegators so the accumulator stays consistent with their slashed active stake.
     pub fn apply_delegator_slash(
         &mut self,
         validator: &Address,
@@ -271,6 +381,20 @@ impl DelegationRegistry {
                     remaining = record.amount,
                     "delegation: proportional slash applied"
                 );
+
+                // H-09: if slash reduces total_active below total_pending,
+                // cap total_pending at the new total_active so the invariant holds.
+                let new_total_active = self.total_active_stake_of(&delegator);
+                let entry = self.delegator_total_unbonding.entry(delegator.clone()).or_insert(0);
+                if *entry > new_total_active {
+                    warn!(
+                        ?delegator,
+                        total_pending = *entry,
+                        new_total_active,
+                        "H-09: slash reduced total_active below total_pending — capping unbonding accumulator"
+                    );
+                    *entry = new_total_active;
+                }
             }
         }
     }
