@@ -42,6 +42,37 @@ zbx-staking    = { path = "../crates/zbx-staking" }
 zbx-keystore   = { path = "../crates/zbx-keystore" }
 zbx-bridge     = { path = "../crates/zbx-bridge" }
 zbx-metrics    = { path = "../crates/zbx-metrics" }
+# --- Subsystems wired in Session 20 (2026-06-26) ---
+# Fee market
+zbx-fee        = { path = "../crates/zbx-fee" }
+# Networking layer
+zbx-gossip     = { path = "../crates/zbx-gossip" }
+# Oracle infrastructure
+zbx-oracle     = { path = "../crates/zbx-oracle" }
+# MEV protection (4-layer: PBS, private pool, redistribution, commit-reveal)
+zbx-mev        = { path = "../crates/zbx-mev" }
+# ERC-4337 account-abstraction bundler
+zbx-bundler    = { path = "../crates/zbx-bundler" }
+# ZBX-native VM (opcode 0xC0–0xC9, CALL family gated behind --zvm-calls)
+zbx-zvm        = { path = "../crates/zbx-zvm" }
+# Snapshot fast-sync manager
+zbx-snapshot   = { path = "../crates/zbx-snapshot" }
+# WASM smart-contract executor
+zbx-wasm       = { path = "../crates/zbx-wasm" }
+# FROST threshold-signature library (k256::Scalar, C-04 closed)
+zbx-threshold  = { path = "../crates/zbx-threshold" }
+# DeFi modules
+zbx-pool       = { path = "../crates/zbx-pool" }
+zbx-lending    = { path = "../crates/zbx-lending" }
+zbx-nft        = { path = "../crates/zbx-nft" }
+# AI inference precompile (opcode 0xCA, integer-only path, M-09 closed)
+zbx-ai-precompile = { path = "../crates/zbx-ai-precompile" }
+# Previously transitive — now explicit direct deps (genesis, config, sync, rewards, zk)
+zbx-genesis    = { path = "../crates/zbx-genesis" }
+zbx-config     = { path = "../crates/zbx-config" }
+zbx-sync       = { path = "../crates/zbx-sync" }
+zbx-rewards    = { path = "../crates/zbx-rewards" }
+zbx-zk         = { path = "../crates/zbx-zk" }
 serde          = { version = "1", features = ["derive"] }
 serde_json     = "1"
 # Task #22: snapshot manifest is bincode-encoded on disk; the importer

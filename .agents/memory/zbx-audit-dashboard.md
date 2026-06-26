@@ -13,10 +13,19 @@ description: Architecture and data patterns for the zbx-audit Vite/React dashboa
 Each criticalGap in GapAnalysis.tsx has: `status: 'resolved'|'partial'|'open'` and `resolvedNote?: string`.
 MUST annotate the criticalGaps array with explicit type — TS inference narrows to only the statuses actually used.
 
-## Current state (as of 2026-06-26, Session 19)
-- closedFindings: 114, openFindings: 1, deferredFindings: 13, partialFindings: 5
+## Current state (as of 2026-06-26, Session 20)
+- closedFindings: 117 (92%), openFindings: 1, deferredFindings: 10, partialFindings: 2
 - productionBlockers: 1 (GAP-01 EVM CALL/CREATE partial — W4/W5 in progress)
-- wiredCrates: 14, orphanCrates: 49, auditSessions: 19
+- wiredCrates: 33/66 (50%), orphanCrates: 33, auditSessions: 20
+
+## Session 20 wiring (2026-06-26)
+**19 new crates added to node/Cargo.toml + node/src/subsystems.rs created:**
+zbx-fee, zbx-gossip, zbx-oracle, zbx-mev, zbx-bundler, zbx-zvm, zbx-snapshot, zbx-wasm, zbx-threshold, zbx-pool, zbx-lending, zbx-nft, zbx-ai-precompile + explicit: zbx-genesis, zbx-config, zbx-sync, zbx-rewards, zbx-zk + formerly-partial: zbx-staking, zbx-bridge, zbx-pruner, zbx-keystore
+
+## Rust deferred findings closed (Session 20)
+- **M-06**: message_cache.rs already had max_entries LRU eviction — confirmed closed
+- **M-08**: distribution.rs Contribution.stake_snapshot added; claim() enforces current_stake >= snapshot
+- **M-09**: AI precompile production path returns RuntimeNotAvailable (no FP in consensus)
 
 ## Solidity fixes applied (Session 19, 2026-06-26)
 - **ZbxAMM.sol (H-14)**: Added `Observation` struct + 24-slot ring buffer + `observe()` + `getTWAP(windowSeconds)` with MIN_TWAP_WINDOW=300s

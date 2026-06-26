@@ -16,6 +16,10 @@ mod network;
 mod noise; // SEC-2026-05-09 (P1+P2): Noise XX transport encryption + crypto PeerId
 mod node;
 mod readiness; // Task #14: replaces Pass-12 mainnet boot-panic guard
+// Session 20 (2026-06-26): wires fee market, gossip, oracle, MEV, bundler,
+// ZVM, snapshot, WASM, threshold, pool, lending, NFT, AI precompile.
+// Also explicitly wires previously-transitive deps: genesis, config, sync, rewards, zk.
+mod subsystems;
 // Task #22: snapshot manifest verification at fast-sync import boundary.
 // `snapshot_import` lives in the lib facade (`src/lib.rs`) so the
 // integration tests under `node/tests/` can exercise it without
