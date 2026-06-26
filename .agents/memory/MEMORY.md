@@ -1,0 +1,1 @@
+- [ZBX Audit Dashboard](zbx-audit-dashboard.md) — audit data is in src/data/auditData.ts; gap statuses in GapAnalysis.tsx criticalGaps array; source code is static files under public/source/zbx-chain/.
